@@ -1,10 +1,10 @@
 ---
 title: "记服务器因CVE-2025-66478,CVE-2025-55182被挂C2的逆向分析经历"
 published: 2025-12-06T15:53:00.000Z
-updated: 2026-04-28T03:10:18.000Z
-description: "本文详细分析了通过Umami中的CVE-2025-55182 Next.js RCE漏洞实施的服务器入侵。内容包括对加载器和Golang僵尸网络Payload的逆向工程，剖析其C2通信、通过阿里云OSS进行数据外泄以及InjectRun、PluginRun等模块化攻击功能。"
+updated: 2026-12-05T04:46:45.000Z
+description: "本文从一次 Umami/Next.js RCE 入侵事件出发，分析投递脚本、内存加载器和 Golang C2 Payload 的配置、通信与远程控制能力。"
 image: ""
-tags: ["网络安全", "逆向", "CVE", "RCE"]
+tags: ["网络安全", "逆向", "CVE", "RCE", "Vshell"]
 category: "运维"
 categories: ["运维", "网络安全"]
 draft: false
@@ -15,7 +15,8 @@ lang: "zh_CN"
 周六傍晚休息的时候阿里云突然给打电话，说服务器可能受到黑客入侵。上阿里云控制台看了一眼：
 ![1.png](./images/2025/12/1385012706.png)
 
-担心的事情还是发生了，近期披露的CVE-2025-55182漏洞可以被RCE，服务器上运行的Umami统计工具使用了包含漏洞的Next.JS版本。早上的时候我手动更新了一下我的Umami，但是看起来官方还并未发布相关更新。服务器告警来源就是umami镜像，执行了一个远程的Shell脚本。  
+担心的事情还是发生了。阿里云告警和容器日志都指向运行 Umami 的镜像，里面执行了一个远程 Shell 脚本。结合刚披露的 Next.js RCE 漏洞，判断入口大概率为 `CVE-2025-55182` / `CVE-2025-66478` 相关的 RCE。
+
 ~~作为一个CTFer，这送上门的样本不研究一下说不过去吧（~~
 
 # 分析
@@ -142,14 +143,13 @@ int __fastcall main(int argc, const char **argv, const char **envp)
   return 0;
 }
 ```
-分析发现主要的几个危险操作：
-1. `v7 = syscall(319LL, "a", 0LL);`，`319`是Linux x64架构下的`memfd_create`系统调用，用于在内存中创建匿名文件。随后，从目标服务器下载Payload，加载到这段内存中并执行。这是一个Fileless Malware，他不会将payload存储在磁盘中，而是直接加载进内存。
-2. `*v9++ ^= 0x99u;`，将从服务器下载到的Payload按字节异或`0x99`，进行解密，可能是用于绕过防火墙
-3. `argva[0] = "[kworker/0:2]";`，将本进程伪装成内核的kworker进程
+加载器的主流程分为四步：
+1. `v7 = syscall(319LL, "a", 0LL);`，`319` 是 Linux x86-64 上的 `memfd_create` 系统调用。加载器把收到的 Go Payload 写进名为 `a` 的匿名内存文件，随后直接执行，因此真正的 Payload 在磁盘上找不到；
+2. `*v9++ ^= 0x99u;` 对下载数据逐字节异或 `0x99`。这应该主要用于规避简单的明文 ELF 特征检测或者绕过防火墙之类的；
+3. `argva[0] = "[kworker/0:2]";` 把用户态进程的 `argv[0]` 伪装成内核工作线程名；
+4. `setenv("CWD", resolved, 1);` 保留了加载器的真实路径，后续自删除等逻辑会用到这个环境变量。
 
-其他操作：
-1. 通过检测是否存在日志文件`/tmp/log_de.log`，判断服务器是否已经被入侵，若已经被入侵则直接退出
-2. 连接C2服务器完成或失败后会间隔10秒再次尝试连接并加载Payload
+程序启动后先检测 `/tmp/log_de.log`，文件存在便直接退出。连接失败时每 10 秒重试；连接成功后进入 `recv -> XOR -> write(memfd)` 循环，直到 C2 关闭连接，再通过 `fexecve` 执行内存中的 Payload。
 
 从上述逆向代码可很明显的看出发马的服务器IP为`119.45.243.154`，但是端口没找到。分析一下设置端口部分的代码：
 ```c
@@ -285,108 +285,150 @@ def restore_symbols():
 if __name__ == "__main__":
     restore_symbols()
 ```
-在IDA中通过`File`-`Script file`选择上述脚本即可导入符号表。同时，将符号表发给AI分析，发现存在一些对OSS存储桶的一些操作函数：
-* `(*Config).GetAccessKeyID` / `GetAccessKeySecret` / `GetSecurityToken` -> **窃取或使用云凭证**。
-* `Bucket.PutObjectFromFile` -> **上传文件**（极可能是在窃取你服务器上的数据并上传到攻击者的 OSS Bucket）。
-* `Bucket.DoPutObject` -> 执行上传操作。
-* `(*Config).LimitUploadSpeed` / `LimitDownloadSpeed` -> 限制带宽占用，防止被你发现网络异常。
 
+在 IDA 中通过 `File` → `Script file` 选择上述脚本即可导入符号表。经过核对，这个 ELF 是静态链接、去掉 ELF 符号表但保留 Go `pclntab` 的 Go 程序，样本 SHA-256 为：
 
-| 混淆后的包名 | 真实包/功能推测 | 证据 (Artifacts) | 行为描述 |
-| :--- | :--- | :--- | :--- |
-| **`ojQuzc_T`** | **Aliyun OSS SDK** | `PutObjectFromFile`, `GetAccessKeySecret` | 连接阿里云 OSS，上传/下载文件，窃取凭证。 |
-| **`l2FdnE6`** | **`os/exec` (命令执行)** | `(*Ps1Jpr8w8).Start`, `StdinPipe`, `Output` | **执行系统命令**。它在调用 Linux shell 命令。 |
-| **`qzjJr5PCHfoj`** | **`os` / 文件系统操作** | `Readdir`, `Chown`, `Truncate`, `SyscallConn` | 遍历目录、修改文件权限、读写文件。 |
-| **`PqV1YDIP`** | **`godbus/dbus` (D-Bus)** | `(*Conn).BusObject`, `(*Conn).Eavesdrop` | 连接 Linux D-Bus。可能用于**权限提升**、监控系统事件或与 `systemd` 交互。 |
-| **`c376cVel0vv`** | **`math/rand`** | `NormFloat64`, `Shuffle`, `Int63` | 生成随机数。常用于生成通信密钥或挖矿算法的随机性。 |
-| **`r_zJbsaQ`** | **`net` (网络底层)** | `DialContext`, `Listen`, `Accept`, `SetKeepAlive` | 建立 TCP/UDP 连接，可能是 C2 通信或作为后门监听端口。 |
-| **`J9ItGl7U`** | **`net/http2`** | `http2ErrCode`, `WriteHeaders`, `WriteData` | 使用 HTTP/2 协议进行通信（可能用于隐藏 C2 流量）。 |
-| **`Otkxde`** | **ECC 密码学库** | `ScalarMult`, `Double`, `SetGenerator` | 椭圆曲线加密。可能是为了加密 C2 通信，或者是**勒索软件**的加密模块。 |
+```text
+4b08bfa1aaa1ed30ce6702cb05eb005b5559aa885fb05e551be759201b6fc0bb
+```
 
-可推测一些可能的程序逻辑：
+GoReSym 只恢复了部分函数名，完整的 `pclntab` 大约包含 9626 个函数。包名和函数名明显经过类似 `garble` 的混淆，但 Go 类型字段、字符串和调用关系仍足够还原主要行为。
 
-1.  **持久化与控制 (D-Bus & Net):**
-    * 它尝试通过 `PqV1YDIP` 包连接 D-Bus，这在服务器恶意软件中较少见，可能试图劫持系统服务或监控管理员行为。
-    * 它通过 `r_zJbsaQ` 监听端口或反弹连接。
+接下来是让 AI 逆向的结果：
 
-2.  **数据窃取 (Aliyun OSS):**
-    * 它并没有将数据传回普通的 C2 服务器 IP，而是利用阿里云 OSS 作为“中转站”。这是一种非常聪明的做法，因为指向阿里云的流量通常会被防火墙视为白名单流量，很难被发现。
+### 程序身份
 
-3.  **命令执行 (os/exec):**
-    * 它包含完整的 Shell 执行能力 (`l2FdnE6`)，可以执行任意命令、下载脚本、修改文件权限。
+Go Payload 的握手会发送完整版本串 `4.9.3`，核心协议版本为 `4.9`。配置字段、命令名称、版本校验和通信方式都与 **Vshell 4.9.3 系列 Linux Agent** 吻合。
 
-4.  **可能的勒索或挖矿特征:**
-    * 大量的数学运算库（`Otkxde`, `HfBi9x4DOLl` 等包包含大量的 `Mul`, `Add`, `Square`, `Invert`）暗示了它是 **计算密集型** 的。
-    * 如果是**勒索软件**：这些数学库用于生成密钥加密文件。
-    * 如果是**挖矿木马**：这些库用于计算哈希。结合它使用了 `math/rand` 的 `Shuffle` 和 `NormFloat64`，这符合某些挖矿算法（如 RandomX）的特征。
+### 内嵌配置
 
-进一步分析，最终找到了这样一个函数`UXTgUQ_stlzy_RraJUM`：
+Agent 的 C2 配置不是明文。程序在虚拟地址 `0x8c6339` 附近保留约 20 KiB 的配置块，前 16 字节同时作为 AES key 和 IV，其余部分使用 AES-128-CBC 解密，并采用 NUL 填充。解出的实际配置为：
+
+```json
+{
+  "server": "119.45.243.154:8443",
+  "type": "tcp",
+  "vkey": "qwe123qwe123",
+  "proxy": "",
+  "salt": "qwe123qwe123",
+  "l": false,
+  "e": false,
+  "d": 30,
+  "h": 10
+}
+```
+
+结合 Go 类型中的残留字段名，可以确认：
+
+* `type: "tcp"`：当前为 TCP 反向连接模式。
+* `proxy: ""`：没有配置出站代理，属于直连 C2。
+* `h: 10`：约为 10 秒心跳。
+* `d: 30`：约为 30 秒断线/连接超时。
+* `l: false`：没有启用监听模式。
+* `e: false`：对应 `Ebpf` 字段，但没有发现 eBPF 实现被启用。
+* vkey 和 salt 都是弱默认值，进一步说明它很可能来自公开流传的破解版或批量生成版本。
+
+### 依赖包映射
+
+符号表中的包名与程序控制流可以对应到以下组件：
+
+| 混淆包名 | 实际依赖 | 能说明什么 |
+| :--- | :--- | :--- |
+| `ojQuzc_T` | Aliyun OSS Go SDK | 支持 OSS 上传、下载和对象存储中转 |
+| `l2FdnE6` | `os/exec` | 能创建进程、执行系统命令 |
+| `qzjJr5PCHfoj` | `os` / 文件系统 | 目录遍历、文件读写、权限和时间修改 |
+| `PqV1YDIP` | `godbus/dbus` | 用于调用桌面门户的截屏接口 |
+| `r_zJbsaQ` | `net` | TCP/UDP 连接、监听和转发 |
+| `J9ItGl7U` | `net/http` 及其 HTTP/2 实现 | 提供 HTTP 栈，并作为 OSS SDK 的依赖 |
+| `c376cVel0vv` | `math/rand` | Go 标准随机数库 |
+| `Otkxde` | `crypto/elliptic` | TLS、证书和标准公钥运算依赖 |
+| `R9HKQ1C6` | `kardianos/service` | 支持 systemd、Upstart、OpenRC、SysV 等服务安装 |
+
+### 远程控制能力
+
+命令分派函数位于 `UXTgUQ_stlzy_RraJUM`。它根据命令字符串长度和内容跳转到不同处理函数：
+
+| 命令 | 实际功能 |
+| :--- | :--- |
+| `A` / `B` | 获取当前目录、系统和文件列表 |
+| `C` / `F` / `U` | 读取或流式读取文件 |
+| `D` / `Upload` | 写入本地文件，即从 C2 上传到受害主机 |
+| `Download` | 打开本地文件、Seek 后回传给 C2，即从受害主机下载 |
+| `E` | 删除文件或目录 |
+| `H` | 复制文件 |
+| `I` | 重命名或移动 |
+| `J` | 创建目录 |
+| `K` | 修改文件时间戳 |
+| `M` | 执行 `/bin/sh -c <命令>` 并回传输出 |
+| `S` | 截屏，结果编码为 JPEG 后回传 |
+| `VI` / `VR` | 安装或卸载系统服务 |
+| `OSS` | 初始化阿里云 OSS 客户端和 Bucket |
+| `DSELF` | 自动删除当前样本 |
+| `EXIT` | 结束当前会话控制逻辑 |
+| `LocalRun` | 本地进程/命令执行分支 |
+| `InjectRun` | 高级执行分支；静态调用图中包含参数解析和后续调度 |
+| `PluginRun` | 插件执行，代码包含 `/proc/%d/fd/%d`、`LD_PRELOAD`、`LD_PARAMS` |
+
+交互式终端模块会分配 PTY，优先尝试 `/bin/zsh`、`/bin/bash`、`/bin/busybox` 和 `/bin/sh`，并设置：
+
+```shell
+TERM=xterm
+HISTFILE=/tmp/.del
+```
+
+文件管理中的内联读写有约 30 MiB 的上限，更大的文件走 `Upload`/`Download` 的流式通道。
+
+### 截屏与插件加载
+
+截屏通过桌面门户完成。程序会调用：
+
+```text
+org.freedesktop.portal.Desktop
+org.freedesktop.portal.Screenshot.Screenshot
+```
+
+并通过 X11 路径做补充实现。`PqV1YDIP` 在这里对应桌面门户截屏流程。
+
+`PluginRun` 会构造 `/proc/<pid>/fd/<fd>`，写入内容并设置 `LD_PRELOAD` 和 `LD_PARAMS`，随后通过动态链接器加载插件。这段控制流对应动态库式插件能力。
+
+### 通信与传输
+
+当前配置为原始 TCP 反向连接，程序使用自定义长度分帧、版本校验和 vkey 认证。主动 TCP 路径未经过额外的 TLS 包装。程序同时链接了 HTTP、HTTP/2、TLS 和 SOCKS5 组件，它们用于实现其他传输与代理模式；当前实例的 C2 配置仍然选择 TCP。
+
+特殊分支的静态含义如下：
+
+* `Z` 返回静态字符串 `mysql_close\t1`，调用图中没有对应的数据库连接或扫描模块。
+* OSS SDK 提供上传、下载和对象存储中转实现；实际调用记录需要结合 OSS 访问日志和云审计确认。
+* `InjectRun` 对应高级执行分支，静态调用图中包含整数解析和后续执行调度。
+* `crypto/elliptic`、大整数和随机数库属于 Go TLS、证书和标准密码栈依赖。
+* Payload 的独立模块包含终端、文件、截屏、服务和插件功能。
+* `119.45.243.154` 是配置中的 C2/Teamserver 地址，更可能是攻击者控制的 VPS、中转节点或 C2 入口。
+
+命令分派器的位置在 `0x7cc5c0`：
+
 ![4.png](./images/2025/12/3232390812.png)
 
-丢给AI分析，结论是：
+入口先校验消息结构和会话状态，随后根据命令字符串长度进入不同分支。沿调用链继续追踪可以看到：`J` 调用 `os.MkdirAll`，用于创建目录；`H` 进入文件复制流程；`I` 调用重命名；`E` 删除目标文件或目录。
 
-这是一个非常典型的 **Golang 编写的 C2 (Command & Control) 指令分发函数**。
+`Z` 分支返回静态字符串 `mysql_close\t1`。调用图中对应的是纯字符串响应，当前按占位分支处理。
 
-结合你之前提供的“Linux 加载器”上下文，这个函数属于被那个加载器下载并执行的**核心木马程序（Bot）**。
+### 还原后的攻击链
 
-### 1. 代码总览与定位
-* **功能**: **指令分发器 (Command Dispatcher)**。这是木马的主循环逻辑之一，负责接收 C2 服务器发送的指令字符串，解析并执行对应的恶意功能。
-* **安全机制**: 函数开头有一个鉴权检查 `if ( v18 == a2 && (unsigned __int8)sub_4035C0() )`。如果校验失败，直接返回 `"401 Not Auth"`，说明该木马具有一定的反扫描或会话认证机制。
+1. 攻击者利用 Umami 容器中的 Next.js RCE 执行初始化 Shell。
+2. Shell 从 `sup001.oss-cn-hongkong.aliyuncs.com` 下载 `python1.sh`。
+3. 脚本按 `uname -m` 从 C2 下载对应架构的 stage。
+4. C 加载器连接 `119.45.243.154:8443`，接收 XOR `0x99` 编码的 Go Payload，写入 memfd 后直接执行。
+5. Go Agent 解密内嵌配置，以 TCP 连接 C2，通过 vkey 完成会话认证。
+6. 操作者可以下发终端、文件管理、截屏、服务持久化、代理或插件相关命令。
 
-### 2. 指令集详细逆向
-代码通过 `switch ( a4 )` 判断指令字符串的长度，然后检查具体的内容。这里有大量的硬编码字符串和 Hex 值：
-
-#### **Case 1 (单字符指令 - 基础控制)**
-这通常是早期版本残留或为了减少流量设计的简写指令：
-* **`I`**: 调用 `os_rename`。功能：**重命名文件**。
-* **`E`**: 调用 `os_removeAll`。功能：**删除文件/清理痕迹**。
-* **`J`**: 返回 "0" 或未知。可能用于心跳检测或状态查询。
-* **`Z`**: 返回 `"mysql_close\t1"`。功能：**数据库相关**，推测该木马包含 MySQL 爆破或连接模块，此指令用于关闭连接。
-* **`H`**: 可能是获取主机信息 (Host Info)。
-* **其他单字母 (A-Y)**: 分别调用了不同的子函数（如 `sub_7CAF40` 等），通常对应：开启代理、执行 Shell 命令、获取系统负载等。
-
-#### **Case 4 (四字符指令)**
-* Hex: `1414092869` -> Little Endian: `0x54495845` -> **"EXIT"**
-* **功能**: 终止木马进程。
-
-#### **Case 8 (八字符指令 - 核心功能)**
-这是最关键的部分，暴露了木马的核心能力：
-1.  **`Download`**
-    * Hex: `0x64616F6C6E776F44LL` -> **"Download"**
-    * **功能**: 下载器功能。从指定 URL 下载文件。
-    * **代码逻辑**: 如果 `a11` (回调函数或接口) 存在，它会调用并处理下载结果。
-2.  **`LocalRun`**
-    * Hex: `0x6E75526C61636F4CLL` -> **"LocalRun"**
-    * **功能**: **本地执行**。可能是执行本地的一个 Shell 脚本或二进制文件。
-
-#### **Case 9 (九字符指令 - 高级攻击)**
-1.  **`InjectRun`**
-    * Hex: `0x75527463656A6E49LL` + `'n'` -> **"InjectRun"**
-    * **功能**: **内存注入执行**。这是一个高级功能，配合你之前看到的 `memfd_create`，这通常指将 Payload 注入到其他进程或在内存中直接运行，不落地。
-2.  **`PluginRun`**
-    * Hex: `0x75526E6967756C50LL` + `'n'` -> **"PluginRun"**
-    * **功能**: **插件执行**。说明该木马是**模块化**的，可以动态加载 `.so` 或 Go 的 `plugin` 模块来扩展功能（如加密货币挖矿、DDoS 攻击、端口扫描等）。
-
-### 3. 响应构造逻辑
-在 `switch` 结束后，代码有一段复杂的字符串拼接逻辑：
-* `*(_WORD *)v71 = 15917` -> ASCII `|` 和 `}` ? 或者特定的分隔符。
-* `*(_BYTE *)(v80 + v79 + 2) = 45` -> ASCII `-`。
-* **结论**: 木马会将命令执行的结果（如“OK”、“Error”或具体数据）用特定的分隔符（如 `|<result>-`）包裹后回传给 C2。
-
-### 4. 总结与画像
-
-结合上一段代码（Loader），我们可以对这个木马做一个完整的画像：
-
-* **家族推测**: 这种 **InjectRun / PluginRun / LocalRun** 的命名风格，以及 Golang 编写、支持模块化插件的特征，极有可能是 **Spark** 僵尸网络或者其变种（如 **Sliver** C2 修改版，但更像黑产自研的 Bot）。也有可能是 **Sysrv-hello** 挖矿蠕虫的变种（它们常混合使用 Go 和 Exploit）。
-* **攻击链条**:
-    1.  **Loader**: 也就是之前的那个 C 代码，负责环境判断、持久化、内存中下载 Bot。
-    2.  **Bot (本代码)**: 也就是这个 Go 程序，常驻内存。
-    3.  **Modules**: 通过 `PluginRun` 动态下发挖矿模块 (XMRig) 或 DDoS 攻击模块。
-    4.  **Lateral Movement (横向移动)**: `mysql_close` 暗示它有扫描弱口令的能力，通过 `InjectRun` 感染内网其他机器。
+加载器本身负责单例检查、下载和内存执行；系统服务安装由 Go Agent 的 `VI` 命令触发。
 
 # 总结
-主要是感觉没什么继续分析的意义了，这个逻辑基本上可以判定是典型的Botnet，找到的IP有99%的概率都是被操控的僵尸机，去调查也没有意义。  
-主要还是总结一下教训，如何防止这类事情发生，对于我这种小规模的个人网站，爆出CVE最好立刻先停用有关一切服务，等确定修复的版本放出后再更新并重新启用
+AI给出的最终画像是：
+
+> 一个经过混淆的 Vshell 4.9.3 系列 Linux Agent，具备交互式 PTY、命令执行、文件管理与传输、截屏、服务安装/卸载、自删除、代理以及 `LD_PRELOAD` 插件加载能力。当前配置为 TCP 直连 `119.45.243.154:8443`，心跳约 10 秒、断线阈值约 30 秒，vkey 和 salt 均为弱默认值。没有充分证据表明它内置了 MySQL 爆破、挖矿、DDoS 或勒索模块。
+
+对于我们个人自建服务来说，爆出高风险 CVE 时，最稳妥的处理是先停用对应入口，完成升级和凭据轮换后再恢复；如果已经执行过未知样本，也许可以先保留内存、进程和环境证据（_丢给AI分析_），再清理容器、服务器等，必要的时候建议重装。
 
 ----
 样本下载：
